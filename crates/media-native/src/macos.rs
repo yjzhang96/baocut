@@ -30,36 +30,42 @@
 
 #![allow(deprecated)]
 
+use std::cell::RefCell;
+use std::ffi::{c_int, c_void};
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow, bail};
 use block2::RcBlock;
-use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyClass, AnyObject};
+use objc2::{AnyThread, msg_send};
 use objc2_av_foundation::{
     AVAssetImageGenerator, AVAssetReader, AVAssetReaderStatus, AVAssetReaderTrackOutput,
-    AVAssetTrack, AVMediaTypeVideo, AVSampleBufferGenerator, AVSampleBufferRequest, AVSampleCursor,
-    AVURLAsset,
+    AVAssetTrack, AVMediaCharacteristicContainsHDRVideo, AVMediaTypeVideo,
+    AVSampleBufferGenerator, AVSampleBufferRequest, AVSampleCursor, AVURLAsset,
 };
 use objc2_core_foundation::{
-    CFDictionary, CFRetained, CFString, CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFDictionary, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageAlphaInfo,
-    CGImageByteOrderInfo, CGInterpolationQuality,
+    CGImageByteOrderInfo, CGInterpolationQuality, kCGColorSpaceITUR_709,
 };
 use objc2_core_media::{
     CMFormatDescription, CMSampleBufferGetDuration, CMSampleBufferGetImageBuffer,
     CMSampleBufferGetPresentationTimeStamp, CMTime, CMTimeRange, kCMTimePositiveInfinity,
 };
 use objc2_core_video::{
-    CVImageBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferHeightKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, kCVPixelFormatType_32BGRA,
+    CVAttachmentMode, CVBufferCopyAttachment, CVImageBuffer, CVPixelBufferGetBaseAddress,
+    CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferUnlockBaseAddress, kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_2100_HLG,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+    kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use objc2_video_toolbox::{VTDecodeFrameFlags, VTDecodeInfoFlags, VTDecompressionSession};
@@ -128,7 +134,9 @@ fn draw_into_rgba(image: &CGImage, width: u32, height: u32) -> Result<RgbaFrame>
     let (pixel_width, pixel_height) = (width as usize, height as usize);
     let stride = pixel_width * 4;
     let mut data = vec![0_u8; stride * pixel_height];
-    let color_space = CGColorSpace::new_device_rgb().context("创建 sRGB 设备色彩空间失败")?;
+    let color_space = unsafe { CGColorSpace::with_name(Some(kCGColorSpaceITUR_709)) }
+        .or_else(CGColorSpace::new_device_rgb)
+        .context("创建 Rec.709 色彩空间失败")?;
     // RGBA8：alpha 在末位、32 位大端序（即字节顺序 R,G,B,A）。视频帧不透明，
     // premultiplied 与否不影响结果；下面仍会把 alpha 统一压成 255。
     let bitmap_info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
@@ -246,7 +254,10 @@ unsafe fn open_inner(
         })
         .filter(|delivery| *delivery != (coded_width, coded_height));
 
-    let (reader, output) = unsafe { start_reader(&asset, &track, from_seconds, delivery)? };
+    let is_hdr = unsafe { AVMediaCharacteristicContainsHDRVideo }
+        .is_some_and(|hdr| unsafe { track.hasMediaCharacteristic(hdr) });
+    let (reader, output) =
+        unsafe { start_reader(&asset, &track, from_seconds, delivery, is_hdr)? };
     Ok(Box::new(AssetReaderFrames {
         asset,
         track,
@@ -257,6 +268,7 @@ unsafe fn open_inner(
         coded_width,
         coded_height,
         delivery,
+        is_hdr,
         rotation,
         track_frame_duration,
         finished: false,
@@ -271,14 +283,19 @@ fn cf_key(key: &CFString) -> &NSString {
     unsafe { &*ptr::from_ref(key).cast::<NSString>() }
 }
 
-/// 顺序流的像素输出设置：32BGRA，给了 `delivery`（编码方向的宽高）时再带上宽高，让解码链路直接交这个尺寸。
-///
-/// 移植自 v2 `native_video.rs` 的 `reader_pixel_settings`：成片导出每帧要的是画面里的尺寸，4K 素材在解码端就缩到
-/// 1080p，省掉一次整幅 4K 的 BGRA 搬运与 CPU 重采样。不给宽高时交源尺寸原样（`bcut-render` 的帧流要的是这个）。
-/// `kCVPixelBuffer…Key` 是 `CFStringRef`，与 `NSString *` toll-free bridged，直接按指针换类型（[`cf_key`]）。
+/// 顺序流的像素输出设置：SDR 走 32BGRA（带 `delivery` 时在解码端直接缩放到交付尺寸）；
+/// HDR 走 10-bit 4:2:0 YUV（保留完整动态范围与色彩附件，交由 Core Image 在 GPU 上做 HDR→SDR 色调映射与缩放）。
 unsafe fn reader_pixel_settings(
     delivery: Option<(u32, u32)>,
+    is_hdr: bool,
 ) -> Retained<NSDictionary<NSString, AnyObject>> {
+    if is_hdr {
+        let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange);
+        return NSDictionary::from_slices(
+            &[cf_key(unsafe { kCVPixelBufferPixelFormatTypeKey })],
+            &[format.as_ref() as &AnyObject],
+        );
+    }
     let format = NSNumber::new_u32(OUTPUT_PIXEL_FORMAT);
     let Some((width, height)) = delivery else {
         return NSDictionary::from_slices(
@@ -311,10 +328,11 @@ unsafe fn start_reader(
     track: &AVAssetTrack,
     from_seconds: f64,
     delivery: Option<(u32, u32)>,
+    is_hdr: bool,
 ) -> Result<(Retained<AVAssetReader>, Retained<AVAssetReaderTrackOutput>)> {
     let reader = unsafe { AVAssetReader::assetReaderWithAsset_error(asset) }
         .map_err(|error| anyhow!("unsupported: 建立 AVAssetReader 失败（{error}）"))?;
-    let settings = unsafe { reader_pixel_settings(delivery) };
+    let settings = unsafe { reader_pixel_settings(delivery, is_hdr) };
     let output = unsafe {
         AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
             track,
@@ -325,7 +343,7 @@ unsafe fn start_reader(
     // 不需要 AVFoundation 再复制一份。
     unsafe { output.setAlwaysCopiesSampleData(false) };
     if !unsafe { reader.canAddOutput(&output) } {
-        bail!("unsupported: AVAssetReader 不接受该视频轨的 32BGRA 输出（交付尺寸 {delivery:?}）");
+        bail!("unsupported: AVAssetReader 不接受该视频轨的像素输出（is_hdr={is_hdr}，交付尺寸 {delivery:?}）");
     }
     unsafe { reader.addOutput(&output) };
     if from_seconds > 0.0 {
@@ -408,6 +426,7 @@ struct AssetReaderFrames {
     coded_height: u32,
     /// 向解码端请求的交付尺寸（编码方向）；`None` = 源尺寸原样。`reopen` 沿用。
     delivery: Option<(u32, u32)>,
+    is_hdr: bool,
     rotation: u16,
     /// 轨道级的帧时长（秒）；样本自带的 duration 无效时用它。
     track_frame_duration: Option<f64>,
@@ -432,12 +451,17 @@ struct KeyframeDecoder {
         CFRetained<VTDecompressionSession>,
         CFRetained<CMFormatDescription>,
     )>,
-    /// 目标像素缓冲属性：32BGRA、编码尺寸（让 VT 自己把 clean aperture 裁掉）。
+    /// 目标像素缓冲属性：SDR 走 32BGRA，HDR 走 10-bit 4:2:0 YUV。
     destination: Retained<NSDictionary<NSString, AnyObject>>,
 }
 
 impl KeyframeDecoder {
-    unsafe fn new(asset: &AVURLAsset, coded_width: u32, coded_height: u32) -> Self {
+    unsafe fn new(
+        asset: &AVURLAsset,
+        coded_width: u32,
+        coded_height: u32,
+        is_hdr: bool,
+    ) -> Self {
         // timebase 为 nil：请求默认 immediate 模式，样本数据同步加载。
         let generator = unsafe {
             AVSampleBufferGenerator::initWithAsset_timebase(
@@ -446,7 +470,12 @@ impl KeyframeDecoder {
                 None,
             )
         };
-        let format = NSNumber::new_u32(OUTPUT_PIXEL_FORMAT);
+        let pixel_format = if is_hdr {
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        } else {
+            OUTPUT_PIXEL_FORMAT
+        };
+        let format = NSNumber::new_u32(pixel_format);
         let width = NSNumber::new_u32(coded_width);
         let height = NSNumber::new_u32(coded_height);
         let destination = NSDictionary::from_slices(
@@ -572,10 +601,11 @@ impl AssetReaderFrames {
         else {
             return Ok(None);
         };
+        let is_hdr = self.is_hdr;
         let decoder = match self.keyframes.as_mut() {
             Some(decoder) => decoder,
             None => self.keyframes.insert(unsafe {
-                KeyframeDecoder::new(&self.asset, self.coded_width, self.coded_height)
+                KeyframeDecoder::new(&self.asset, self.coded_width, self.coded_height, is_hdr)
             }),
         };
         let request = unsafe {
@@ -615,7 +645,7 @@ impl AssetReaderFrames {
                 } else if image.is_null() {
                     Err(anyhow!("VideoToolbox 没有交出像素"))
                 } else {
-                    unsafe { pixel_buffer_to_rgba(&*image, rotation) }
+                    unsafe { pixel_buffer_to_rgba(&*image, rotation, None) }
                 };
                 if let Ok(mut guard) = sink.lock() {
                     *guard = Some(decoded);
@@ -672,7 +702,13 @@ impl FrameSource for AssetReaderFrames {
     fn reopen(&mut self, from_seconds: f64) -> Result<()> {
         self.cancel();
         let (reader, output) = objc2::rc::autoreleasepool(|_| unsafe {
-            start_reader(&self.asset, &self.track, from_seconds, self.delivery)
+            start_reader(
+                &self.asset,
+                &self.track,
+                from_seconds,
+                self.delivery,
+                self.is_hdr,
+            )
         })?;
         self.reader = reader;
         self.output = output;
@@ -709,6 +745,7 @@ impl FrameSource for AssetReaderFrames {
         if self.finished {
             return Ok(None);
         }
+        let target_size = if self.is_hdr { self.delivery } else { None };
         loop {
             // 每帧一个 autorelease 池（同 `next_decoded`）。
             let step = objc2::rc::autoreleasepool(|_| -> Result<Option<Option<DecodedInto>>> {
@@ -725,9 +762,11 @@ impl FrameSource for AssetReaderFrames {
                 };
                 let (width, height) = if self.rotation == 0 {
                     // 不转的素材（绝大多数）直接从像素缓冲换进调用方的缓冲：不分配、不再复制一遍。
-                    unsafe { pixel_buffer_into_rgba(image.as_ref(), data)? }
+                    unsafe { pixel_buffer_into_rgba(image.as_ref(), target_size, data)? }
                 } else {
-                    let frame = unsafe { pixel_buffer_to_rgba(image.as_ref(), self.rotation)? };
+                    let frame = unsafe {
+                        pixel_buffer_to_rgba(image.as_ref(), self.rotation, target_size)?
+                    };
                     *data = frame.data;
                     (frame.width, frame.height)
                 };
@@ -759,6 +798,7 @@ impl FrameSource for AssetReaderFrames {
         if self.finished {
             return Ok(None);
         }
+        let target_size = if self.is_hdr { self.delivery } else { None };
         loop {
             // 每帧一个 autorelease 池：AVFoundation 内部的临时对象不会攒到线程退出。
             let step = objc2::rc::autoreleasepool(|_| -> Result<ReadStep> {
@@ -776,7 +816,8 @@ impl FrameSource for AssetReaderFrames {
                     // 没有像素的样本（格式变更等标记）：跳过，不算 EOF。
                     return Ok(ReadStep::Skip);
                 };
-                let frame = unsafe { pixel_buffer_to_rgba(image.as_ref(), self.rotation)? };
+                let frame =
+                    unsafe { pixel_buffer_to_rgba(image.as_ref(), self.rotation, target_size)? };
                 Ok(ReadStep::Frame(DecodedFrame {
                     pts_seconds,
                     duration_seconds,
@@ -802,13 +843,138 @@ impl FrameSource for AssetReaderFrames {
     }
 }
 
-/// `CVPixelBuffer`（32BGRA）→ 摆正后的 top-down RGBA8。
+#[link(name = "CoreImage", kind = "framework")]
+unsafe extern "C" {
+    static kCIFormatRGBA8: c_int;
+}
+
+thread_local! {
+    static CI_TONEMAP_STATE: RefCell<Option<(Retained<AnyObject>, CFRetained<CGColorSpace>)>> =
+        const { RefCell::new(None) };
+}
+
+fn with_ci_tonemap_context<R>(
+    f: impl FnOnce(&AnyObject, &CGColorSpace) -> Result<R>,
+) -> Result<R> {
+    CI_TONEMAP_STATE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        if borrow.is_none() {
+            let ctx_cls =
+                AnyClass::get(c"CIContext").context("CoreImage CIContext 类不可用")?;
+            let ctx: Retained<AnyObject> = unsafe { msg_send![ctx_cls, context] };
+            let color_space =
+                unsafe { CGColorSpace::with_name(Some(kCGColorSpaceITUR_709)) }
+                    .or_else(CGColorSpace::new_device_rgb)
+                    .context("创建 Rec.709 色彩空间失败")?;
+            *borrow = Some((ctx, color_space));
+        }
+        let (ctx, cs) = borrow.as_ref().expect("just initialized");
+        f(ctx, cs)
+    })
+}
+
+/// 检测 `CVPixelBuffer` 是否携带 HDR 传输函数（HLG / PQ）或 BT.2020 色域附件。
+unsafe fn is_hdr_pixel_buffer(buffer: &objc2_core_video::CVPixelBuffer) -> bool {
+    let mut mode = CVAttachmentMode::ShouldPropagate;
+    if let Some(trc) =
+        unsafe { CVBufferCopyAttachment(buffer, kCVImageBufferTransferFunctionKey, &mut mode) }
+    {
+        let hlg: &CFType = unsafe { kCVImageBufferTransferFunction_ITU_R_2100_HLG }.as_ref();
+        let pq: &CFType = unsafe { kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ }.as_ref();
+        if &*trc == hlg || &*trc == pq {
+            return true;
+        }
+    }
+    if let Some(primaries) =
+        unsafe { CVBufferCopyAttachment(buffer, kCVImageBufferColorPrimariesKey, &mut mode) }
+    {
+        let bt2020: &CFType = unsafe { kCVImageBufferColorPrimaries_ITU_R_2020 }.as_ref();
+        if &*primaries == bt2020 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 通过 Core Image 在 GPU 上将 HDR / 非 32BGRA `CVPixelBuffer` 色调映射并转换到 Rec.709 `RGBA8`。
+unsafe fn core_image_into_rgba(
+    buffer: &objc2_core_video::CVPixelBuffer,
+    target_size: Option<(u32, u32)>,
+    data: &mut Vec<u8>,
+) -> Result<(u32, u32)> {
+    let src_width = CVPixelBufferGetWidth(buffer);
+    let src_height = CVPixelBufferGetHeight(buffer);
+    if src_width == 0 || src_height == 0 {
+        bail!("AVFoundation 返回了空尺寸视频帧");
+    }
+    let (out_width, out_height) = match target_size {
+        Some((w, h)) if w > 0 && h > 0 => (w as usize, h as usize),
+        _ => (src_width, src_height),
+    };
+    let row_bytes = out_width * 4;
+    data.resize(row_bytes * out_height, 0);
+
+    with_ci_tonemap_context(|ctx, color_space| {
+        let ci_image_cls =
+            AnyClass::get(c"CIImage").context("CoreImage CIImage 类不可用")?;
+        let ci_image: Retained<AnyObject> =
+            unsafe { msg_send![ci_image_cls, imageWithCVPixelBuffer: buffer] };
+        let transformed: Retained<AnyObject> = if out_width == src_width && out_height == src_height {
+            ci_image
+        } else {
+            let sx = out_width as f64 / src_width as f64;
+            let sy = out_height as f64 / src_height as f64;
+            let transform = CGAffineTransform {
+                a: sx,
+                b: 0.0,
+                c: 0.0,
+                d: sy,
+                tx: 0.0,
+                ty: 0.0,
+            };
+            unsafe { msg_send![&*ci_image, imageByApplyingTransform: transform] }
+        };
+        let bounds = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: out_width as f64,
+                height: out_height as f64,
+            },
+        };
+        unsafe {
+            let _: () = msg_send![
+                ctx,
+                render: &*transformed,
+                toBitmap: data.as_mut_ptr().cast::<c_void>(),
+                rowBytes: row_bytes as isize,
+                bounds: bounds,
+                format: kCIFormatRGBA8,
+                colorSpace: color_space
+            ];
+        }
+        for pixel in data.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok((out_width as u32, out_height as u32))
+    })
+}
+
+/// `CVPixelBuffer`（32BGRA 或 HDR）→ 摆正后的 top-down RGBA8。
 ///
 /// `bytesPerRow` 通常带对齐补白（16/64 字节），**不能**当成 `width * 4`。
 unsafe fn pixel_buffer_to_rgba(
     buffer: &objc2_core_video::CVPixelBuffer,
     rotation: u16,
+    target_size: Option<(u32, u32)>,
 ) -> Result<RgbaFrame> {
+    if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA
+        || unsafe { is_hdr_pixel_buffer(buffer) }
+    {
+        let mut data = Vec::new();
+        let (w, h) = unsafe { core_image_into_rgba(buffer, target_size, &mut data)? };
+        let frame = RgbaFrame::new(w, h, data)?;
+        return Ok(scale::rotate_rgba(&frame, rotation));
+    }
     let flags = CVPixelBufferLockFlags::ReadOnly;
     if unsafe { CVPixelBufferLockBaseAddress(buffer, flags) } != 0 {
         bail!("锁定 CVPixelBuffer 失败");
@@ -838,11 +1004,17 @@ unsafe fn pixel_buffer_to_rgba(
     Ok(scale::rotate_rgba(&frame, rotation))
 }
 
-/// `CVPixelBuffer`（32BGRA、不需要摆正）→ 紧排的 top-down RGBA8，写进 `data`（长度改成一帧）。返回宽高。
+/// `CVPixelBuffer`（32BGRA 或 HDR、不需要摆正）→ 紧排的 top-down RGBA8，写进 `data`（长度改成一帧）。返回宽高。
 unsafe fn pixel_buffer_into_rgba(
     buffer: &objc2_core_video::CVPixelBuffer,
+    target_size: Option<(u32, u32)>,
     data: &mut Vec<u8>,
 ) -> Result<(u32, u32)> {
+    if CVPixelBufferGetPixelFormatType(buffer) != kCVPixelFormatType_32BGRA
+        || unsafe { is_hdr_pixel_buffer(buffer) }
+    {
+        return unsafe { core_image_into_rgba(buffer, target_size, data) };
+    }
     let flags = CVPixelBufferLockFlags::ReadOnly;
     if unsafe { CVPixelBufferLockBaseAddress(buffer, flags) } != 0 {
         bail!("锁定 CVPixelBuffer 失败");
