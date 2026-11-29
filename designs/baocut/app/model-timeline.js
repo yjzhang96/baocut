@@ -768,6 +768,42 @@
     return {start: span.start, end, snap: r.snap};
   }
 
+  function editRow(elements, el, mode, span, pointer) {
+    const rest = elements.filter(e => e.id !== el.id).sort((a,b) => a.start - b.start);
+    const original = rest.filter(e => e.start < el.start).length;
+    const patches = {};
+    const duration = el.end - el.start;
+    let {start, end} = span;
+    if (mode === 'drag' && rest.some(e => e.end > start && e.start < end)) {
+      const hit = rest.find(e => e.start <= pointer && pointer < e.end);
+      const slot = hit ? rest.indexOf(hit) + Number(pointer >= (hit.start + hit.end) / 2)
+        : rest.findIndex(e => e.end > start && e.start < end);
+      if (slot === original) {
+        start = Math.max(rest[slot - 1]?.end || 0, Math.min(start, (rest[slot]?.start ?? Infinity) - duration));
+      } else if (slot > original) {
+        rest.slice(original,slot).forEach(e => { patches[e.id] = {start:e.start-duration, end:e.end-duration}; });
+        start = patches[rest[slot-1].id].end;
+      } else {
+        start = hit && hit === rest[slot-1] ? hit.end : rest[slot].start;
+      }
+      end = start + duration;
+    }
+    if (mode === 'left') {
+      const lift = Math.max(0, (rest[original-1]?.end || 0) - start);
+      start += lift; end += lift;
+    }
+    patches[el.id] = {start, end};
+    let cursor = 0;
+    rest.forEach(e => {
+      const old = patches[e.id] || e;
+      let at = Math.max(cursor,old.start);
+      if (at < end && at + old.end - old.start > start) at = end;
+      cursor = at + old.end - old.start;
+      if (at !== old.start) patches[e.id] = {start:at, end:cursor};
+    });
+    return patches;
+  }
+
   /** 块够不够宽画图标与名字（45px 判据） */
   const showsLabel = (w) => w >= LABEL_MIN_W;
 
@@ -945,6 +981,6 @@
     ringSize, ringWidth, ringFills, showsMedia, wavePath,
     LABEL_MAX, truncate, memberSpan, importState,
     cueLabel,
-    snapPoints, snapTime, dragSpan, trimSpan, showsLabel, animBands,
+    editRow, snapPoints, snapTime, dragSpan, trimSpan, showsLabel, animBands,
   };
 })();

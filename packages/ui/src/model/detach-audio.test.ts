@@ -56,6 +56,12 @@ describe('分离音频', () => {
     ]);
   });
 
+  it('keeps a disabled clip or a muted source track silent after detaching', () => {
+    const item = videoItem('v1', 't1', 0, 30, { enabled: false });
+    const seq = sequence([track('t1', 'visual', 0, { muted: true })], [item]);
+    expect(detachAudioOperations(seq, item)[1]).toMatchObject({ items: [{ enabled: false, mix: { muted: true } }] });
+  });
+
   it('包络照抄', () => {
     const envelope = [{ percent: 0, volume: 1 }, { percent: 100, volume: 0.2 }];
     const item = videoItem('v1', 't1', 0, 30, { embeddedAudio: { enabled: true, volume: 1, envelope } });

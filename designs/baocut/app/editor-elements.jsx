@@ -53,6 +53,10 @@
       mark(id + ':' + Object.keys(patch || {}).join(','));
       setElDocsRaw((s) => Object.assign({}, s, {[id]: Object.assign({}, s[id], patch)}));
     }, [mark]);
+    const setTimelineEdits = useCallback((patches) => {
+      mark();
+      setElDocsRaw(s => ({...s, ...Object.fromEntries(Object.entries(patches).map(([id, patch]) => [id, {...s[id], ...patch}]))}));
+    }, [mark]);
     // pose 是 elDocs 里的一个子袋，单独给一个写口子：手势每一帧都在写它
     const setElPose = useCallback((id, patch) => {
       mark('pose:' + id);
@@ -102,6 +106,14 @@
       if (!(opts && opts.quiet)) pick({kind: 'element', id: el.id, elKind: el.kind});
       return el;
     }, [pick, showEl, mark]);
+    const detachAudio = (el) => {
+      if (el.kind !== 'video' || el.muted) return;
+      setElDoc(el.id, {muted:true});
+      const id = 'audio-' + nextSeq() + '-' + el.id;
+      addElement({id, kind:'audio', icon:'wave', hue:'blue', added:true, asset:el.asset, name:el.name,
+        start:el.start, end:el.end, srcStart:el.srcStart || 0, rate:el.rate || 1, style:el.style}, {quiet:true});
+      pick({kind:'element', id, elKind:'audio'});
+    };
     /* 删除就是删除：用户造的从 `added` 里拿走，演示元素进 `dropped`——两条路都让它从
        画布与时间轴上真的消失。此前演示元素只是取消选中，得在 toast 里解释一句「演示
        元素不删除」，那是把原型的装置讲给用户听。 */
@@ -191,7 +203,7 @@
       setElStyleRaw(D.canvasStyle);
     }, []);
 
-    return {elStyle, setElStyle, elStyleOf, elDocs, setElDoc, setElPose, elements,
+    return {elStyle, setElStyle, elStyleOf, elDocs, setElDoc, setTimelineEdits, detachAudio, setElPose, elements,
       addElement, removeElement, removeElements, restoreElement, removeMember, groupOf, nextSeq,
       shown, showEl, elSnapshot, elRestore, resetEntry, elCommitRef: commitRef};
   }

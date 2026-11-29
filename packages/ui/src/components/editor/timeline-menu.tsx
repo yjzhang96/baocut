@@ -1,6 +1,9 @@
 import { useRef, type ReactElement } from 'react';
 import type { AssetRecord, DocumentRecord, Id, Sequence } from '@baocut/protocol';
 import { Header, Heading, Keyboard, Menu, MenuItem, MenuSection, MenuTrigger, Text } from '@react-spectrum/s2';
+import AudioWave from '@react-spectrum/s2/icons/AudioWave';
+import VolumeOff from '@react-spectrum/s2/icons/VolumeOff';
+import VolumeTwo from '@react-spectrum/s2/icons/VolumeTwo';
 import CopyIcon from '@react-spectrum/s2/icons/Copy';
 import CutIcon from '@react-spectrum/s2/icons/Cut';
 import DeleteIcon from '@react-spectrum/s2/icons/Delete';
@@ -11,6 +14,9 @@ import VisibilityOff from '@react-spectrum/s2/icons/VisibilityOff';
 import { style } from '@react-spectrum/s2/style' with { type: 'macro' };
 import { Pressable } from 'react-aria-components';
 import { TIMELINE_EDIT_COPY as COPY } from '../../copy.ts';
+import { canDetachAudio } from '../../model/detach-audio.ts';
+import { M as TOOLBAR } from '../../model/stage-toolbar-copy.ts';
+import { P } from '../player/player-copy.ts';
 import { itemLabel } from '../../model/editor.ts';
 import type { DubBlock } from '../../model/timeline-dub.ts';
 import { useEditor } from '../../state/editor-store.ts';
@@ -27,6 +33,7 @@ import {
   cutSelection,
   deleteSelection,
   duplicateSelection,
+  detachAudio,
   pasteClipboard,
   removeSelectionSpan,
   setItemEnabled,
@@ -105,11 +112,24 @@ function TimelineItemMenu({
     ? [...(canSplit ? [] : ['split']), ...(canRemoveSpan ? [] : ['removeSpan'])]
     : ['split', 'cut', 'paste', 'duplicate', 'toggle', 'delete', 'removeSpan'];
 
+  const asset = item?.type === 'video' ? assets[item.assetRef.id] : undefined;
+  const hasAudio = item?.type === 'audio' || (item?.type === 'video' && !!asset?.revisions[item.assetRef.revision]?.audio);
+  const muted = item?.type === 'audio' ? !!item.mix.muted : item?.type === 'video' && !item.embeddedAudio.enabled;
+  const canChangeAudio = editable && !!item && !item.locked && !sequence.tracks.find((track) => track.id === item.trackId)?.locked;
+  if (!canChangeAudio || !hasAudio) disabled.push('mute');
+  if (!canChangeAudio || item?.type !== 'video' || !canDetachAudio(item, asset)) disabled.push('detach');
+
   const run = (key: string) => {
     if (!item) return;
     switch (key) {
       case 'split':
         return splitAtPlayhead(actions, [item.id]);
+      case 'mute':
+        if (canChangeAudio && hasAudio) void actions.apply([{ type: 'setAudioMix', sequenceId: sequence.id, itemId: item.id, muted: !muted }]);
+        return;
+      case 'detach':
+        if (canChangeAudio && item.type === 'video' && canDetachAudio(item, asset)) void detachAudio(actions, sequence, item, TOOLBAR.detachedNotice);
+        return;
       case 'copy':
         return void copySelection();
       case 'cut':
@@ -187,6 +207,16 @@ function TimelineItemMenu({
           </MenuItem>
         </MenuSection>
         <MenuSection>
+          {item?.type === 'video' ? (
+            <MenuItem id="detach" textValue={TOOLBAR.toolLabel['detach-audio']}>
+              <AudioWave /><Text slot="label">{TOOLBAR.toolLabel['detach-audio']}</Text>
+            </MenuItem>
+          ) : null}
+          {hasAudio ? (
+            <MenuItem id="mute" textValue={muted ? P.unmute : P.mute}>
+              {muted ? <VolumeTwo /> : <VolumeOff />}<Text slot="label">{muted ? P.unmute : P.mute}</Text>
+            </MenuItem>
+          ) : null}
           <MenuItem id="toggle" textValue={enabled ? COPY.disable : COPY.enable}>
             {enabled ? <VisibilityOff /> : <Visibility />}
             <Text slot="label">{enabled ? COPY.disable : COPY.enable}</Text>

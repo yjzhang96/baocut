@@ -104,13 +104,13 @@
   /* ---------- 元素条（可拖、可裁、会吸附） ----------
      手势分整条拖动 / 裁左端 / 裁右端三种（`drag` / `left` / `right`），
      判据与吸附全在 BC_TL 里（纯层，有单测），这一层只把鼠标位移换成秒数。 */
-  function ElementBlock({el, row, pxps, on, ctx, onSnap, onDraft, onMenu}) {
+  function ElementBlock({el, row, pxps, on, ctx, onSnap, onDraft, onMenu, neighbour}) {
     const app = useApp();
     const [hot, setHot] = useState(false);
     const [gesture, setGesture] = useState(null);      // 'drag' | 'left' | 'right'
     const [draft, setDraft] = useState(null);          // 拖动中的临时区间
     const c = stops(el.hue);
-    const span = draft || {start: el.start, end: el.end};
+    const span = draft || neighbour || {start: el.start, end: el.end};
     const w = Math.max(2, vw(ctx, span.start, span.end, pxps));
     const label = TL.showsLabel(w);
     const bands = TL.animBands(span, (ctx.elDocs[el.id] || {}).anim);
@@ -161,24 +161,31 @@
         el.id, ctx.playT, ctx.duration);
       setGesture(mode);
       let last = base;
+      let edits = {};
+      const grab = (e.clientX - e.currentTarget.getBoundingClientRect().left) / pxps;
       const move = (ev) => {
         const dt = (ev.clientX - x0) / pxps;
+        const targets = ev.altKey || !dt ? [] : pts.filter(p => !((mode !== 'right' && p.t === base.start) || (mode !== 'left' && p.t === base.end)));
         const r = mode === 'drag'
-          ? TL.dragSpan(base, dt, ctx.duration, pts, pxps)
-          : TL.trimSpan(base, mode, dt, ctx.duration, pts, pxps);
-        last = r;
-        setDraft({start: r.start, end: r.end});
+          ? TL.dragSpan(base, dt, Math.max(ctx.duration, base.end + Math.max(0, dt)), targets, pxps)
+          : TL.trimSpan(base, mode, dt, Math.max(ctx.duration, base.end + Math.max(0, dt)), targets, pxps);
+        if (mode === 'left' && (el.kind === 'audio' || el.kind === 'video')) r.start = Math.max(r.start, el.start - (el.srcStart || 0) / (el.rate || 1));
+        edits = TL.editRow(TL.rowEls(row), el, mode, r, base.start + grab + dt);
+        last = edits[el.id];
+        if (mode === 'left' && (el.kind === 'audio' || el.kind === 'video')) last.srcStart = (el.srcStart || 0) + (r.start - base.start) * (el.rate || 1);
+        setDraft(last);
         // 组行拖动中成员行要跟着走（成员的位置是相对组行算的）
-        if (onDraft) onDraft({id: el.id, start: r.start, end: r.end});
+        if (onDraft) onDraft({id: el.id, start: last.start, end: last.end, edits});
         onSnap(r.snap ? {t: r.snap.t, full: !!r.snap.full, row: r.snap.row} : null);
       };
-      const up = () => {
+      const up = (ev) => {
+        if (ev.clientX !== x0 || last !== base) move(ev);
         window.removeEventListener('mousemove', move);
         window.removeEventListener('mouseup', up);
         setGesture(null); setDraft(null); onSnap(null);
         if (onDraft) onDraft(null);
         if (Math.abs(last.start - base.start) > 0.001 || Math.abs(last.end - base.end) > 0.001) {
-          ctx.setElDoc(el.id, {start: +last.start.toFixed(2), end: +last.end.toFixed(2)});
+          ctx.setTimelineEdits(edits);
           app.toast(`${el.name} · ${T.timecode(last.start)} → ${T.timecode(last.end)}`);
         }
       };

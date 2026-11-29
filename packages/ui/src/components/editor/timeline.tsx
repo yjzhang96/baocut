@@ -48,7 +48,9 @@ import {
   type ClipKind,
 } from '../../model/editor.ts';
 import { captionKindLabel } from '../../model/caption-tracks.ts';
-import { importAndPlace, isPlaceable, moveOperation, placeAsset, trimBounds, trimOperation } from '../../model/editor-ops.ts';
+import { importAndPlace, isPlaceable, placeAsset, trimBounds } from '../../model/editor-ops.ts';
+import { dragIndex, planMove, planTrim, type DragPlan } from '../../model/timeline-drag.ts';
+import { TIMELINE_RIPPLE_COPY } from './timeline-ripple-copy.ts';
 import { kindOfFileName } from '../../model/space.ts';
 import type { Rect } from '../../model/stage-pose.ts';
 import {
@@ -102,7 +104,7 @@ const RULER = 24;
 const MEDIA_ROW_HEIGHT = 64;
 const ROW_HEIGHT = 40;
 /** 吸附阈值（像素，原型 10px）。 */
-const SNAP_PX = 10;
+const SNAP_PX = 5;
 /** 按下后移动超过这么多像素才算拖动。 */
 const DRAG_PX = 3;
 /** 视频片段窄于这个宽度就不画胶片条与波形，只留色块。 */
@@ -354,6 +356,8 @@ function trackDropChanges(rows: readonly { track: Track }[], trackId: Id, drop: 
 type Gesture =
   | {
       kind: 'move';
+      originY: number;
+      plan?: DragPlan;
       itemId: Id;
       itemIds: Id[];
       originX: number;
@@ -364,7 +368,7 @@ type Gesture =
       offsetY: number;
       snap: number | null;
     }
-  | { kind: 'trim'; itemId: Id; edge: 'start' | 'end'; frame: number; snap: number | null }
+  | { kind: 'trim'; originX: number; plan?: DragPlan; itemId: Id; edge: 'start' | 'end'; frame: number; snap: number | null }
   | {
       /** 按住行头拖，换这条轨道在同一叠里的上下：目标是同一叠（画面与字幕一叠、声音一叠）的另一行，放在它上面或下面（显示上的上下）。 */
       kind: 'track';
@@ -429,8 +433,10 @@ export function Timeline({
   const viewport = measured ?? 800;
   const [gesture, setGestureState] = useState<Gesture | null>(null);
   // 指针事件可能比重绘来得快：手势以 ref 为准，state 只用来重画。
+  const pointerId = useRef<number | null>(null);
   const gestureRef = useRef<Gesture | null>(null);
   const setGesture = (next: Gesture | null) => {
+    if (next === null) pointerId.current = null;
     gestureRef.current = next;
     setGestureState(next);
   };
@@ -460,6 +466,8 @@ export function Timeline({
   }, [rows, sequence, documents]);
   const duration = durationSeconds(sequence);
   const laneWidth = Math.max(viewport - HEAD, PAD * 2 + (duration + 30) * pps);
+  const dragScene = useMemo(() => dragIndex(sequence), [sequence]);
+  const dragTargets = useRef<number[]>([]);
   const tracks = useMemo(() => new Map(sequence.tracks.map((t) => [t.id, t])), [sequence.tracks]);
   const items = useMemo(() => new Map(sequence.items.map((i) => [i.id, i])), [sequence.items]);
   // 每条轨的件按起点排好：只画与看得见的时间窗相交的那几件（model/timeline-window.ts）。
@@ -472,6 +480,18 @@ export function Timeline({
     }
     return new Map<Id, SpanIndex<SequenceItem>>([...byTrack].map(([id, list]) => [id, spanIndex(list, (item) => itemFrames(item, fps))]));
   }, [sequence.items, fps]);
+  // A detached clip can be several rows below its picture. Reveal the selected audio row vertically.
+  const selectedAudioTrack = selection.length === 1 && items.get(selection[0]!)?.type === 'audio'
+    ? items.get(selection[0]!)!.trackId : null;
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current;
+    const lane = selectedAudioTrack && laneRefs.current.get(selectedAudioTrack);
+    if (!scroller || !lane || gestureRef.current) return;
+    const bounds = scroller.getBoundingClientRect();
+    const rect = lane.getBoundingClientRect();
+    if (rect.bottom > bounds.bottom) scroller.scrollTop += rect.bottom - bounds.bottom;
+    else if (rect.top < bounds.top + RULER) scroller.scrollTop += rect.top - bounds.top - RULER;
+  }, [selectedAudioTrack]);
   const dubs = useDubBlocks(sequence, documents, assets);
   // 第一次转录时还没有字幕轨：识别出来的段落先画在一条临时行里（timeline-live.tsx）。
   const liveRows = useLiveRows(videoId, sequence, documents);
@@ -596,10 +616,12 @@ export function Timeline({
   const snapThreshold = (SNAP_PX / pps) * perSecond;
 
   /** 在阈值内吸附到最近的目标；`edges` 是正在动的边（帧），返回要补的偏移。 */
-  const snapOffset = (edges: number[], targets: number[]): { offset: number; at: number | null } => {
+  const snapOffset = (edges: number[], origins: number[], free: boolean): { offset: number; at: number | null } => {
     let best: { offset: number; at: number } | null = null;
-    for (const edge of edges) {
-      for (const target of targets) {
+    if (free) return { offset: 0, at: null };
+    for (const [i, edge] of edges.entries()) {
+      for (const target of dragTargets.current) {
+        if (target === Math.round(origins[i]!)) continue;
         const offset = target - edge;
         if (Math.abs(offset) <= snapThreshold && (!best || Math.abs(offset) < Math.abs(best.offset))) best = { offset, at: target };
       }
@@ -608,12 +630,12 @@ export function Timeline({
   };
 
   // ---- 手势 ----
-  // 按下后在 window 上跟踪移动与松开，不依赖元素的指针捕获：拖动中窗口失焦会丢掉捕获，指针也可能离开片段。
+  // Pointer capture and window listeners keep tracking when the pointer leaves the clip.
   // 没收到松开（在别的窗口里松开了）就作废，不提交。
 
   const onClipPointerDown = (event: ReactPointerEvent<HTMLDivElement>, item: SequenceItem) => {
     // 右键（以及 macOS 上的 ⌃点按）开菜单，不动选区、不起手势（见 onClipContextMenu）。
-    if (event.button !== 0 || (MAC && event.ctrlKey)) {
+    if (!event.isPrimary || event.button !== 0 || (MAC && event.ctrlKey)) {
       event.stopPropagation();
       return;
     }
@@ -622,15 +644,26 @@ export function Timeline({
       toggleSelect(item.id);
       return;
     }
+    // The border belongs to the clip itself, outside its absolutely positioned handle.
+    if (editable && !item.locked && !tracks.get(item.trackId)?.locked && event.currentTarget.querySelector('.bc-clip-handle')) {
+      const box = event.currentTarget.getBoundingClientRect();
+      const zone = Math.min(10, box.width / 4);
+      if (event.clientX <= box.left + zone) return onHandlePointerDown(event, item, 'start');
+      if (event.clientX >= box.right - zone) return onHandlePointerDown(event, item, 'end');
+    }
     const group = selection.includes(item.id) ? selection : [item.id];
     if (!selection.includes(item.id)) select([item.id]);
     if (!editable || item.locked || tracks.get(item.trackId)?.locked) return;
+    event.preventDefault();
+    pointerId.current = event.pointerId;
     event.currentTarget.setPointerCapture(event.pointerId);
+    dragTargets.current = snapTargets(sequence, frameAt(useEditor.getState().playhead, fps), new Set(group));
     setGesture({
       kind: 'move',
+      originY: event.clientY,
       itemId: item.id,
       itemIds: group,
-      originX: event.clientX,
+      originX: contentPoint(event.clientX, event.clientY).x,
       started: false,
       deltaFrames: 0,
       trackId: null,
@@ -649,13 +682,16 @@ export function Timeline({
   };
 
   const onHandlePointerDown = (event: ReactPointerEvent<HTMLDivElement>, item: SequenceItem, edge: 'start' | 'end') => {
-    if (event.button !== 0) return;
+    if (!event.isPrimary || event.button !== 0 || (MAC && event.ctrlKey)) return;
+    event.preventDefault();
     event.stopPropagation();
     select([item.id]);
     if (!editable) return;
+    pointerId.current = event.pointerId;
+    dragTargets.current = snapTargets(sequence, frameAt(useEditor.getState().playhead, fps), new Set([item.id]));
     event.currentTarget.setPointerCapture(event.pointerId);
     const range = itemFrames(item, fps);
-    setGesture({ kind: 'trim', itemId: item.id, edge, frame: Math.round(edge === 'start' ? range.start : range.end), snap: null });
+    setGesture({ kind: 'trim', originX: contentPoint(event.clientX, event.clientY).x, itemId: item.id, edge, frame: Math.round(edge === 'start' ? range.start : range.end), snap: null });
   };
 
   /** 配音块的右缘：拖它改这一句的语速（设计稿 timeline-dub.jsx `beginStretch`）。 */
@@ -749,16 +785,15 @@ export function Timeline({
       setGesture({ ...gesture, started: true, offsetY: dy, target });
       return;
     }
-    const playheadFrame = frameAt(useEditor.getState().playhead, fps);
     if (gesture.kind === 'move') {
-      const dx = event.clientX - gesture.originX;
-      if (!gesture.started && Math.abs(dx) < DRAG_PX) return;
+      const dx = contentPoint(event.clientX, event.clientY).x - gesture.originX;
+      if (!gesture.started && Math.max(Math.abs(dx), Math.abs(event.clientY - gesture.originY)) < DRAG_PX) return;
       const moved = gesture.itemIds.map((id) => items.get(id)).filter((i): i is SequenceItem => !!i);
       const grabbed = items.get(gesture.itemId);
       if (!grabbed) return;
       let delta = Math.round((dx / pps) * perSecond);
       const range = itemFrames(grabbed, fps);
-      const snapped = snapOffset([range.start + delta, range.end + delta], snapTargets(sequence, playheadFrame, new Set(gesture.itemIds)));
+      const snapped = snapOffset([range.start + delta, range.end + delta], [range.start, range.end], event.altKey || dx === 0);
       delta += Math.round(snapped.offset);
       const earliest = Math.min(...moved.map((i) => itemFrames(i, fps).start));
       delta = Math.max(delta, -Math.floor(earliest));
@@ -766,21 +801,28 @@ export function Timeline({
       const trackId = over && over.kind === tracks.get(grabbed.trackId)?.kind && !over.locked ? over.id : null;
       const from = laneRefs.current.get(grabbed.trackId)?.getBoundingClientRect().top ?? 0;
       const to = trackId ? (laneRefs.current.get(trackId)?.getBoundingClientRect().top ?? from) : from;
-      setGesture({ ...gesture, started: true, deltaFrames: delta, trackId, offsetY: to - from, snap: snapped.at });
+      const plan = planMove(dragScene, { ...gesture, deltaFrames: delta, trackId }, frameAtClientX(event.clientX));
+      const placed = plan.placements.get(grabbed.id) ?? range;
+      const snap = snapped.at === Math.round(placed.start) || snapped.at === Math.round(placed.end) ? snapped.at : null;
+      setGesture({ ...gesture, started: true, deltaFrames: delta, trackId, offsetY: plan.blocked ? 0 : to - from, snap, plan });
       return;
     }
     const item = items.get(gesture.itemId);
     if (!item) return;
-    const raw = frameAtClientX(event.clientX);
-    const snapped = snapOffset([raw], snapTargets(sequence, playheadFrame, new Set([item.id])));
     const range = itemFrames(item, fps);
-    const bounds = trimBounds(item, assets, sequence);
+    const dx = contentPoint(event.clientX, event.clientY).x - gesture.originX;
+    const origin = range[gesture.edge];
+    const raw = origin + (dx / pps) * perSecond;
+    const snapped = snapOffset([raw], [origin], event.altKey || Math.abs(dx) < 1);
+    const bounds = trimBounds(item, assets, sequence, true);
     let frame = Math.round(raw + snapped.offset);
     frame =
       gesture.edge === 'start'
         ? Math.min(Math.max(frame, bounds.min), Math.ceil(range.end) - 1)
         : Math.max(Math.min(frame, bounds.max), Math.floor(range.start) + 1);
-    setGesture({ ...gesture, frame, snap: snapped.at === frame ? snapped.at : null });
+    const plan = planTrim(dragScene, item, gesture.edge, frame);
+    const shown = (plan.placements.get(item.id) ?? range)[gesture.edge];
+    setGesture({ ...gesture, frame: shown, snap: snapped.at === shown ? snapped.at : null, plan });
   };
 
   const onGestureEnd = () => {
@@ -820,39 +862,30 @@ export function Timeline({
       );
       return;
     }
-    if (done.kind === 'move') {
-      if (!done.started) return;
-      const operation = moveOperation(sequence, {
-        itemId: done.itemId,
-        itemIds: done.itemIds,
-        deltaFrames: done.deltaFrames,
-        trackId: done.trackId,
-      });
-      if (operation) void apply([operation], done.itemIds.length > 1 ? EditLabel.moveClips() : undefined);
-      return;
-    }
-    const item = items.get(done.itemId);
-    const operation = item ? trimOperation(sequence, item, done.edge, done.frame) : null;
-    if (operation) void apply([operation]);
+    const plan = done.plan;
+    if (plan?.blocked) return void ToastQueue.neutral(TIMELINE_RIPPLE_COPY.locked, { timeout: 3500 });
+    if (plan?.operations.length) void apply(plan.operations, done.kind === 'move' ? EditLabel.moveClips() : undefined);
   };
 
   const gestureHandlers = useRef({ move: onGestureMove, end: onGestureEnd });
   gestureHandlers.current = { move: onGestureMove, end: onGestureEnd };
-  const gestureActive = gesture !== null;
-  useEffect(() => {
-    if (!gestureActive) return;
+  useLayoutEffect(() => {
+    const owns = (event: PointerEvent) => gestureRef.current && (pointerId.current === null || event.pointerId === pointerId.current);
     const onMove = (event: PointerEvent) => {
+      if (!owns(event)) return;
       if (event.buttons === 0) setGesture(null);
       else gestureHandlers.current.move(event);
     };
     // 松开的位置也算一次移动：快速拖动时浏览器会合并 pointermove，最后一段可能只出现在 pointerup 里。
     const onUp = (event: PointerEvent) => {
+      if (!owns(event)) return;
       gestureHandlers.current.move(event);
       gestureHandlers.current.end();
     };
-    const onCancel = () => setGesture(null);
+    const onCancel = (event: PointerEvent) => { if (owns(event)) setGesture(null); };
+    const onBlur = () => { if (gestureRef.current) setGesture(null); };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
+      if (!gestureRef.current || event.key !== 'Escape') return;
       event.preventDefault();
       event.stopPropagation();
       setGesture(null);
@@ -860,14 +893,16 @@ export function Timeline({
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onBlur);
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onBlur);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [gestureActive]);
+  }, []);
 
   // 框选中滚动（滚轮、触控板）：指针没动，矩形的当前点跟着内容走。
   const marqueeTracking = useRef(marqueeTo);
@@ -958,18 +993,11 @@ export function Timeline({
   };
   pin(gestureItemId);
   pin(menu?.itemId);
-  const shifting = gesture?.kind === 'move' ? gesture : null;
-  if (shifting || nudged) {
-    const moved = new Set(shifting?.itemIds);
-    const nudgedIds = new Set(nudged?.itemIds);
-    for (const id of new Set([...moved, ...nudgedIds])) {
-      const item = items.get(id);
-      if (!item) continue;
-      const delta = (moved.has(id) ? shifting!.deltaFrames : 0) + (nudgedIds.has(id) ? nudged!.deltaFrames : 0);
-      const range = itemFrames(item, fps);
-      if (range.end + delta >= windowFrom && range.start + delta <= windowTo) pinned.push(item);
-    }
+  const placements = (moving ?? trimming)?.plan?.placements;
+  for (const [id, span] of placements ?? []) {
+    if (span.end >= windowFrom && span.start <= windowTo) pin(id);
   }
+  for (const id of nudged?.itemIds ?? []) pin(id);
   const laneItems = (track: Track) => {
     const index = lanes.get(track.id);
     return index ? spansIn(index, windowFrom, windowTo, pinned) : [];
@@ -978,16 +1006,9 @@ export function Timeline({
   const renderClip = (item: SequenceItem) => {
     const range = startOf(item);
     const shift = nudged && nudged.itemIds.includes(item.id) ? nudged.deltaFrames : 0;
-    let start = range.start + shift;
-    let end = range.end + shift;
-    if (moving && moving.itemIds.includes(item.id)) {
-      start += moving.deltaFrames;
-      end += moving.deltaFrames;
-    }
-    if (trimming && trimming.itemId === item.id) {
-      if (trimming.edge === 'start') start = trimming.frame;
-      else end = trimming.frame;
-    }
+    const placed = placements?.get(item.id) ?? range;
+    const start = placed.start + shift;
+    let end = placed.end + shift;
     const stretched = stretching?.itemId === item.id ? stretching.stretch : null;
     if (stretched) end = start + stretched.seconds * perSecond;
     const left = xOfFrame(start);
@@ -1000,7 +1021,7 @@ export function Timeline({
     const seconds = (end - start) / perSecond;
     const look = CLIP_LOOKS[clipKind(item)];
     const muted = item.type === 'audio' && !!item.mix.muted;
-    const moved = (moving && moving.itemIds.includes(item.id) ? moving.deltaFrames : 0) + shift;
+    const moved = trimming?.itemId === item.id && trimming.edge === 'start' ? end - range.end : start - range.start;
     const dub = item.type === 'audio' ? dubs.get(item.id) : undefined;
     if (dub && item.type === 'audio') {
       return (
@@ -1081,7 +1102,7 @@ export function Timeline({
             {width > 90 ? <span className={clipMeta}>{E.seconds2(seconds)}</span> : null}
           </>
         )}
-        {!locked && editable && (width > 10 || trimming?.itemId === item.id) ? (
+        {!locked && editable && width >= 6 && (!('timeMap' in item) || item.timeMap.kind !== 'hold') ? (
           <>
             <div className="bc-clip-handle" data-edge="start" onPointerDown={(event) => onHandlePointerDown(event, item, 'start')} />
             <div className="bc-clip-handle" data-edge="end" onPointerDown={(event) => onHandlePointerDown(event, item, 'end')} />
@@ -1150,7 +1171,7 @@ export function Timeline({
   const readoutFrame = moving
     ? (() => {
         const grabbed = items.get(moving.itemId);
-        return grabbed ? startOf(grabbed).start + moving.deltaFrames : null;
+        return grabbed ? (placements?.get(grabbed.id)?.start ?? startOf(grabbed).start) : null;
       })()
     : trimming
       ? trimming.frame

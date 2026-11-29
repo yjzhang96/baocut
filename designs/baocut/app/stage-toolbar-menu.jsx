@@ -349,7 +349,7 @@
         } else if (id === 'hide-subs') { onClose(); ctx.setSubsOn(false); }
         /* 停用片段（v2 的「隐藏」）：画面与导出跳过它，条子随选中框一起消失；在时间线上右键可重新启用。 */
         else if (id === 'disable') toast('已停用这个片段：画面与导出都跳过它，在时间线上右键可重新启用', true);
-        else if (id === 'detach-audio') toast('已把这一段的声音分离成独立音频轨', true);
+        else if (id === 'detach-audio') ctx.detachAudio(el);
         /* 「应用到所有字幕」在**仅这一条**那一档有第二层意思（第 102 轮）：把这一条
            自己改过的那几项推上去，成为全部字幕的样式，覆盖表随之清空。这正是用户
            调完一条满意之后想做的事——此前那一档下按这一颗只会报一句与覆盖表无关的

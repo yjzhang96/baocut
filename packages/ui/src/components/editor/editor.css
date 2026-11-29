@@ -16,13 +16,17 @@
   overflow: hidden;
   display: flex;
   user-select: none;
+  touch-action: none;
 }
 /* 普通片段：标题、时长竖排居中；图标随字色。 */
 .bc-clip-item {
   flex-direction: column;
   justify-content: center;
-  padding-inline: 8px;
+  padding-inline: 0;
   --iconPrimary: currentColor;
+}
+.bc-clip-item > span {
+  margin-inline: 6px;
 }
 /* 配音块：色条、译文、语速角标横排。 */
 .bc-dub-block {
@@ -36,8 +40,8 @@
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 7px;
-  max-width: 33%;
+  width: 10px;
+  max-width: 25%;
   cursor: ew-resize;
   z-index: 1;
 }

@@ -44,7 +44,8 @@ const NO_CUTS: TrackedCut[] = [];
 
 const bandStyle = style({
   position: 'absolute',
-  zIndex: 1,
+  // Clips receive edge drags. The exposed band between rows retains its restore/retime controls.
+  zIndex: 0,
   boxSizing: 'border-box',
   display: 'block',
   padding: 0,

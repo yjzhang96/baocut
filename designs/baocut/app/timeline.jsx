@@ -464,7 +464,7 @@
                       <React.Fragment key={el.id}>
                         <ElementBlock el={el} row={r} pxps={pxps} ctx={ctx}
                           on={ctx.isSel('element', el.id)}
-                          onSnap={setSnap} onDraft={setDraft} onMenu={setBlkMenu} />
+                          neighbour={draft?.edits?.[el.id]} onSnap={setSnap} onDraft={setDraft} onMenu={setBlkMenu} />
                         {el.kind === 'video'
                           ? <window.CoverBands row={r} ctx={ctx} pxps={pxps} spans={coverOf(el)} /> : null}
                       </React.Fragment>

@@ -242,7 +242,12 @@ export async function setItemEnabled(actions: EditorActions, itemId: Id, enabled
 export async function detachAudio(actions: EditorActions, sequence: Sequence, item: VideoItem, notice: string): Promise<void> {
   if (!live()?.editable) return;
   const receipt = await actions.apply(detachAudioOperations(sequence, item), EditLabel.detachAudio());
-  if (receipt) undoToast(actions, notice, receipt);
+  if (receipt) {
+    const fresh = live()?.sequence;
+    const ids = fresh && createdItemIds(receipt.createdIds, fresh);
+    if (ids?.length) useEditor.getState().select(ids);
+    undoToast(actions, notice, receipt);
+  }
 }
 
 /** ⌘A：选中播放头下的片段（原型 selectAll）。 */

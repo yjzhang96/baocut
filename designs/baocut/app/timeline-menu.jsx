@@ -39,6 +39,9 @@
                 <MenuRule />
               </>
             ) : null}
+            {isVideo ? <MenuItem icon="wave" label="分离音频" disabled={el.muted} onClick={run(() => ctx.detachAudio(el))} /> : null}
+            {isVideo || el?.kind === 'audio' ? <MenuItem icon={el.muted ? 'vol2' : 'vol0'} label={el.muted ? '取消静音' : '静音'}
+              onClick={run(() => ctx.setElDoc(el.id, {muted: !el.muted}))} /> : null}
             <MenuItem icon="copy" label="复制" suffix="⌘C" onClick={run(cb.copy)} />
             <MenuItem icon="split" label="剪切" suffix="⌘X" onClick={run(cb.cut)} />
             <MenuItem icon="attach" label="粘贴" suffix="⌘V" onClick={run(cb.paste)} />

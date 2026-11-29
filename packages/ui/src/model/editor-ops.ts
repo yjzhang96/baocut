@@ -321,7 +321,7 @@ export function usageCount(sequence: Sequence | null, assetId: Id): number {
  * 没有源时间的实例（图片、文字、图形、字幕）没有长度限制。合成的结尾只受预渲染替身的长度限制（代码包本身没有时长），
  * 没有替身时只有开头的限制。只是界面上的限制，越界时引擎同样会拒绝。
  */
-export function trimBounds(item: SequenceItem, assets: Record<Id, AssetRecord>, sequence: Sequence): { min: number; max: number } {
+export function trimBounds(item: SequenceItem, assets: Record<Id, AssetRecord>, sequence: Sequence, rippleHead = false): { min: number; max: number } {
   const { start, end } = itemFrames(item, sequence.fps);
   const perSecond = sequence.fps.num / sequence.fps.den;
   const timeMap = itemTimeMap(item);
@@ -331,7 +331,8 @@ export function trimBounds(item: SequenceItem, assets: Record<Id, AssetRecord>, 
   const timed = item.type === 'composition' ? item.prerender : item.type === 'video' || item.type === 'audio' ? item.assetRef : undefined;
   const revision = timed ? assets[timed.id]?.revisions[timed.revision] : undefined;
   const duration = revision?.duration ? mediaTimeToSeconds(revision.duration) : null;
-  const min = Math.max(0, Math.ceil(start - (sourceIn / rate) * perSecond - 1e-6));
+  const sourceMin = Math.ceil(start - (sourceIn / rate) * perSecond - 1e-6);
+  const min = rippleHead ? sourceMin : Math.max(0, sourceMin);
   const max = duration === null ? Number.POSITIVE_INFINITY : Math.floor(start + ((duration - sourceIn) / rate) * perSecond + 1e-6);
   return { min, max: Math.max(max, Math.ceil(end)) };
 }

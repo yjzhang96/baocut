@@ -896,3 +896,9 @@ test('单条文字叠在原片上面：「添加文本框」造出来的字不�
   const rank = TL.stackRank(rows);
   assert.ok(rank.txt > rank.vid, '文字的名次高于原片');
 });
+
+test('dragging a packed cut extends or reorders the row', () => {
+  const a = {id:'a', start:0, end:3}, b = {id:'b', start:3, end:9};
+  assert.deepEqual(TL.editRow([a,b], a, 'right', {start:0, end:4}, 4), {a:{start:0,end:4}, b:{start:4,end:10}});
+  assert.deepEqual(TL.editRow([a,b], a, 'drag', {start:5,end:8}, 7), {b:{start:0,end:6}, a:{start:6,end:9}});
+});

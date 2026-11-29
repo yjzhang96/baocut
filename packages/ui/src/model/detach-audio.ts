@@ -19,6 +19,7 @@ export function detachAudioOperations(sequence: Sequence, item: VideoItem): Edit
   const { fps } = sequence;
   const { enabled: _enabled, envelope, ...fades } = item.embeddedAudio;
   const mix: AudioMix = envelope?.length ? { ...fades, envelope } : fades;
+  if (sequence.tracks.find((track) => track.id === item.trackId)?.muted) mix.muted = true;
   return [
     { type: 'addTrack', sequenceId: sequence.id, kind: 'audio', ref: DETACH_TRACK_REF },
     {
@@ -35,6 +36,7 @@ export function detachAudioOperations(sequence: Sequence, item: VideoItem): Edit
           playDuration: { ticks: String(item.span.durationFrames * fps.den), timescale: fps.num },
           timeMap: item.timeMap,
           mix,
+          ...(!item.enabled ? { enabled: false } : {}),
           ...(item.name !== undefined ? { name: item.name } : {}),
         },
       ],
